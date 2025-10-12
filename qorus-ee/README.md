@@ -316,6 +316,8 @@ The following are environment variables that you can set when running the Docker
 | `QORE_TYPESCRIPT_ACTION_SCRIPTS` | A colon-separated list of JavaScript files containing data provider app-action definitions and code; files must use absolute paths from the server's perspective; for example a file in a persistent local location like `user/apps/my_app/index.js`, the path to use in this environment variable would be `/opt/qorus/user/apps/my_app/index.js` (Qorus 7+) |
 | `QORUS_ADMIN_PASS` | Qorus admin user password, to which the *admin* account password will be set (see `2` below) |
 | `QORUS_FORCE_CHECK_SCHEMA` | Force the schema alignment to run; allows for DB downgrades to be performed when starting Qorus
+| `QORUS_FORCE_LOG_STDOUT` | Reconfigure all loggers and appenders to output to `stdout`; conflicts with `QORUS_FORCE_RESET_LOGGERS` (requires Qorus 7.0.7+)
+| `QORUS_FORCE_RESET_LOGGERS` | Reconfigure all loggers and appenders to output to standard file locations; conflicts with `QORUS_FORCE_LOG_STDOUT` (requires Qorus 7.0.7+)
 | `QORUS_GID` | GID under which Qorus will run |
 | `QORUS_UID` | UID under which Qorus will run |
 | `TZ` | The time zone locale for the container (ex: `Europe/Prague`: see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones for more info)
