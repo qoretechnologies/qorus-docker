@@ -4,7 +4,7 @@
 
  There are four images available, two based on Ubuntu, and two based on Alpine Linux.  Docker images contain a minimal set of packages able to run everything.  All Docker images as of Qorus v5.1+ are multiarch images, supporting amd64 (x86_64) and arm64 (aarch64) processors.
 
-The latest `latest` tag is for version `7.0.x`.
+The latest `latest` tag is for version `7.1.x`.
 
 Available images for Qorus Integration Engine(R) Enterprise Edition:
 - `public.ecr.aws/qorus/qorus-ee:latest` (Ubuntu 24.04 LTS with Java 17, Python 3.11, Oracle Instant Client 21.1, Firebird ODBC drivers)
@@ -96,32 +96,157 @@ docker run --name qorus \
 - Update the value of the `QORUS_ADMIN_PASS` environment variable option above to set a custom admin password (Enterprise Edition only)
 - Update the image name if necessary before starting
 
-### Podman example
-Podman is compatible with Docker, but it runs rootless, and in the container it runs as root, which is mapped to the current user on the host, therefore the same command line can be used with the `QORUS_UID` and `QORUS_GID` environment variables omitted - these environment variables should not be used with podman.
+### Minimal Volumeless Example (Qorus 7.1+)
 
-Download and start the Qorus image in a podman container:
+Qorus 7.1+ can run without any mounted volumes, making Docker deployments simpler and more portable:
+
+```
+docker run --name pg -e POSTGRES_PASSWORD=omq -d postgres:17
+docker run --name qorus \
+    --link pg:postgres \
+    -p 8011:8011 \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
+    -e TZ=Europe/Prague \
+    -d public.ecr.aws/qorus/qorus-ee:latest
+```
+
+No volumes, no UID/GID configuration, no options files — just the database connection and a master password.
+
+See [Volumeless Operation](#volumeless-operation-qorus-71), [Master Password](#master-password-qorus-71), and [Setting Options via Environment Variables](#setting-qorus-options-via-environment-variables-qorus-71) below for details.
+
+### Podman / Rootless Docker Example
+
+Podman and Docker rootless mode both run containers without real root privileges. The container process runs as root inside the container, but this is mapped to the current user on the host. Therefore `QORUS_UID` and `QORUS_GID` are unnecessary and should not be used.
+
+In Qorus 7.1+, `chown` operations are automatically skipped when the container detects it is running in rootless mode or when directories are not writable, so no special configuration is needed.
+
+Download and start the Qorus image in a podman or rootless Docker container:
 
 ```
 podman run --name qorus \
     --link pg:postgres \
     --restart always
     -p 8011:8011 \
-    --ulimit nofile=8192:8192 \
-    --ulimit nproc=8192:8192 \
-    -e OMQ_DB_NAME=postgres \
-    -e OMQ_DB_TYPE=pgsql \
-    -e OMQ_DB_HOST=postgres \
-    -e OMQ_DB_USER=postgres \
-    -e OMQ_DB_PASS=omq \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
     -e TZ=Europe/Prague \
     -e QORUS_ADMIN_PASS=changeme \
-    -v $HOME/qorus/etc:/opt/qorus/etc \
-    -v $HOME/qorus/log:/opt/qorus/log \
-    -v $HOME/qorus/user:/opt/qorus/user \
     -d public.ecr.aws/qorus/qorus-ee:latest
 ```
 
-**NOTE** Qorus on podman requires Qorus 6.0.14 or better
+For rootless Docker, simply replace `podman` with `docker` in the command above.
+
+*NOTE*: Qorus on podman requires Qorus 6.0.14 or better. Rootless Docker is supported starting with Qorus 7.1.
+
+## Volumeless Operation (Qorus 7.1+)
+
+Qorus 7.1+ can run without any mounted volumes, which simplifies deployment and makes containers fully disposable. This is achieved through several features that eliminate the need for persistent filesystem state:
+
+- **Logs default to stdout** — when no log volume is detected (the container's log directory is on the same device as `/`), Qorus automatically configures all loggers to write to stdout. This integrates naturally with `docker logs`, Kubernetes log collectors, and centralized logging systems.
+- **Options stored in the database** — system options are stored in the `system_options` database table instead of the `$OMQ_DIR/etc/options` file. Options can be set via environment variables (see [Setting Options via Environment Variables](#setting-qorus-options-via-environment-variables-qorus-71)).
+- **Encryption keys derived from master password** — when `QORUS_MASTER_PASSWORD` is set, encryption keys are derived using PBKDF2 and stored in the database wrapped with AES-256-GCM. No key files need to be mounted. See [Master Password](#master-password-qorus-71) for details.
+- **HTTPS certificates auto-generated** — a self-signed certificate is generated inside the container if none is mounted.
+
+**Minimal volumeless example:**
+```
+docker run --name pg -e POSTGRES_PASSWORD=omq -d postgres:17
+docker run --name qorus \
+    --link pg:postgres \
+    -p 8011:8011 \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
+    -e TZ=Europe/Prague \
+    -d public.ecr.aws/qorus/qorus-ee:latest
+```
+
+Volumes can still be mounted for backward compatibility or when persistent local storage is desired (e.g. for user code or log files on the host).
+
+**Option priority** (highest to lowest):
+1. Command-line arguments
+2. Environment variables (`QORUS_*`)
+3. Database (`system_options` table)
+4. Options file (`$OMQ_DIR/etc/options`)
+5. Defaults
+
+## Master Password (Qorus 7.1+)
+
+The `QORUS_MASTER_PASSWORD` environment variable enables volumeless operation by allowing Qorus to store encryption keys in the database instead of on the filesystem.
+
+**How it works:**
+- On first startup with `QORUS_MASTER_PASSWORD` set, Qorus generates encryption keys (for network encryption, sensitive data, and sensitive values) and stores them in the `system_options` database table, encrypted with a key derived from the master password using PBKDF2-HMAC-SHA256 (600,000 iterations) and AES-256-GCM key wrapping.
+- On subsequent startups, the master password is used to unwrap the stored keys from the database.
+- If the master password is incorrect, Qorus will exit with a `MASTER-KEY-ERROR`.
+- If encryption keys already exist as files (from a previous installation), they are automatically migrated to the database.
+
+**When `QORUS_MASTER_PASSWORD` is NOT set:**
+- Qorus falls back to file-based encryption keys in `$OMQ_DIR/etc/` (`network.key`, `sensitive_data.key`, `sensitive_value.key`).
+- The `$OMQ_DIR/etc` directory must be writable or the key files must already exist.
+- This is the traditional behavior and works with mounted volumes.
+
+**Important notes:**
+- The master password must be the same on every startup — changing it requires `qctl change-master-password`.
+- To migrate existing file-based keys to the database, set `QORUS_MASTER_PASSWORD` and use `qctl migrate-keys`.
+- Store the master password securely (e.g. Docker secrets, Kubernetes secrets, or a vault).
+
+## Rootless Containers (Qorus 7.1+)
+
+Qorus 7.1+ supports rootless containers natively, including both podman and Docker rootless mode.
+
+**Key improvements in 7.1:**
+- `QORUS_UID`/`QORUS_GID` are auto-detected and unnecessary in rootless mode.
+- `chown` operations are automatically skipped when the container is running rootless or when directories are not writable.
+- The `--user` flag works with Docker (previously required root).
+- No special configuration is needed — rootless mode is detected automatically.
+
+**Running with Docker rootless mode:**
+```
+docker run --name qorus \
+    --link pg:postgres \
+    -p 8011:8011 \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
+    -e TZ=Europe/Prague \
+    -d public.ecr.aws/qorus/qorus-ee:latest
+```
+
+**Running with podman:**
+```
+podman run --name qorus \
+    --link pg:postgres \
+    -p 8011:8011 \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
+    -e TZ=Europe/Prague \
+    -d public.ecr.aws/qorus/qorus-ee:latest
+```
+
+## Setting Qorus Options via Environment Variables (Qorus 7.1+)
+
+Any Qorus option can be set via an environment variable using the following naming convention:
+
+| Option Format | Environment Variable Format |
+| --- | --- |
+| `qorus.<option-name>` | `QORUS_<OPTION_NAME>` |
+| `qorus-client.<option-name>` | `QORUS_CLIENT_<OPTION_NAME>` |
+
+Hyphens in option names are replaced with underscores, and the name is uppercased.
+
+**Common examples:**
+
+| Qorus Option | Environment Variable |
+| --- | --- |
+| `qorus.systemdb` | `QORUS_SYSTEMDB` |
+| `qorus.http-secure-server` | `QORUS_HTTP_SECURE_SERVER` |
+| `qorus.rbac-security` | `QORUS_RBAC_SECURITY` |
+| `qorus.openai-api-key` | `QORUS_OPENAI_API_KEY` |
+| `qorus.disable-telemetry` | `QORUS_DISABLE_TELEMETRY` |
+| `qorus-client.allow-test-execution` | `QORUS_CLIENT_ALLOW_TEST_EXECUTION` |
+| `qorus-client.omq-data-tablespace` | `QORUS_CLIENT_OMQ_DATA_TABLESPACE` |
+
+This is the preferred way to configure Qorus in containers — it is more Docker-native than editing options files and works with volumeless deployments.
+
+*NOTE*: Environment variables take precedence over database-stored and file-based options, but command-line arguments take the highest precedence. See [Volumeless Operation](#volumeless-operation-qorus-71) for the full priority order.
 
 ## Docker Usage Info
 
@@ -154,7 +279,7 @@ The `--link` option is used to connect the Qorus container to another container.
 The `--restart` option configures the behaviour when the container exits, whether it be through an error, a normal exit etc. Since we usually want Qorus to always be running, we select the `always` flag.
 
 The `-p` options are used to forward/publish internal container ports to host's ports.
-With the default `options` file configuration, Qorus is set up to run on port 8011 for HTTPS traffic
+By default, Qorus is set up to run on port 8011 for HTTPS traffic
 (note that a self-signed certificate is used).  If you want to have multiple Qorus containers running on
 the same machine with the default config, you can simply map them to different outer ports, for example
 like this: `-p 12345:8011`. Without these port options, you won't be able to connect to Qorus from outside the container.
@@ -162,16 +287,22 @@ With the given option, you can connect to the Qorus instance with `https://local
 REST API.  Note that the format is *-p host_post:container_port*, so if you use `-p 12345:8011`, then you would connect
 to Qorus with `https://localhost:12345` on the host.
 
-The `-e` options set up environment variables. The ones related to system DB configuration are unnecessary if you mount the `/etc` directory containing `options` or `dbparams` file with correctly set up system DB connection.
+The `-e` options set up environment variables. In Qorus 7.1+, the `QORUS_SYSTEMDB` environment variable is the preferred way to configure the system DB connection (see [System DB configuration](#system-db-configuration)). The `OMQ_DB_*` variables are also supported for backward compatibility but only work on the first initialization.
 
-Likewise, the `-v` options are used for mounting volumes (host filesystem directories) into the container. Mounting them is unnecessary and they can still be accessed easily from the docker data directory.
+The `-v` options are used for mounting volumes (host filesystem directories) into the container. In Qorus 7.1+, volumes are optional — see [Volumeless Operation](#volumeless-operation-qorus-71). When volumes are not mounted, they can still be accessed from the Docker data directory.
 
-More info about the database configuration can be seen in the *System DB configuration* section.
-
-**NOTE** Omit the `QORUS_UID` and `QORUS_GID` environment variables with podman
+**NOTE** Omit the `QORUS_UID` and `QORUS_GID` environment variables with podman or rootless Docker (Qorus 7.1+ auto-detects these)
 
 ## Minimal example for testing
 
+**Qorus 7.1+ (recommended):**
+```
+docker run --name pg -e POSTGRES_PASSWORD=omq -e TZ=Europe/Prague -e PGTZ=Europe/Prague -d postgres:17
+docker run --name qorus --link pg:postgres -p 8011:8011 -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" -e QORUS_MASTER_PASSWORD="test" -e TZ=Europe/Prague -d public.ecr.aws/qorus/qorus-ee:latest
+docker exec -it qorus bash -l
+```
+
+**Pre-7.1 (using `OMQ_DB_*` variables):**
 ```
 docker run --name pg -e POSTGRES_PASSWORD=omq -e TZ=Europe/Prague -e PGTZ=Europe/Prague -d postgres:17
 docker run --name qorus --link pg:postgres -p 8011:8011 --ulimit nofile=8192:8192 --ulimit nproc=8192:8192 -e OMQ_DB_NAME=postgres -e OMQ_DB_TYPE=pgsql -e OMQ_DB_HOST=postgres -e OMQ_DB_USER=postgres -e OMQ_DB_PASS=omq -e QORUS_TZ=Europe/Prague -d public.ecr.aws/qorus/qorus-ee:latest
@@ -179,19 +310,64 @@ docker exec -it qorus bash -l
 ```
 
 *NOTE*:
-- the above example does not mount any config directories from the host in the containers, therefore neither the DB nor Qorus will run with persistent configuration or data; this example should only be used for quick testing.
+- The above examples do not mount any config directories from the host. With Qorus 7.1+ and `QORUS_MASTER_PASSWORD`, options and encryption keys are stored in the database, so no volumes are needed. Without `QORUS_MASTER_PASSWORD`, neither the DB nor Qorus will run with persistent configuration; this should only be used for quick testing.
 
 ## Logging
 
-The container's logging is set up to merge stdout and stderr to one log. You can see all the output of the initialization script, the base `qorus` command and of `runit`, which is used as light init system in the Qorus Docker image.
+Qorus supports three logging modes: **stdout** (default in volumeless containers), **file-based** (default when a log volume is mounted), and **Elasticsearch** (for centralized log management).
 
-To view log of the container's output, you can use the following:
+### Auto-detection (Qorus 7.1+)
 
+Qorus automatically detects the logging mode based on whether a log volume is mounted:
+- **No log volume mounted** — all loggers are directed to stdout, integrating naturally with `docker logs`, Kubernetes log collectors, and Docker log drivers.
+- **Log volume mounted** — loggers write to rotating files in `$OMQ_DIR/log` (detected by comparing the device ID of `/opt/qorus/log` with its parent directory).
+
+### Stdout logging
+
+This is the default in volumeless containers. To view logs:
 ```
 docker logs <CONTAINER>
 ```
 
-Other Qorus logs are then available in the `OMQ_DIR/log` directory, which you can read either by connecting to the container via bash shell or by mounting the log directory to a directory on the host filesystem.
+To force stdout logging even when a log volume is mounted:
+```
+-e QORUS_FORCE_LOG_STDOUT=1
+```
+
+### File-based logging
+
+To enable file-based logging, mount a volume at `/opt/qorus/log`:
+```
+-v $HOME/qorus/log:/opt/qorus/log
+```
+
+Qorus writes rotating log files for workflows, services, jobs, and system components. Logs can be read by connecting to the container or from the mounted directory on the host.
+
+To reset loggers to file-based defaults (e.g. after previously switching to stdout or Elasticsearch):
+```
+-e QORUS_FORCE_RESET_LOGGERS=1
+```
+
+*NOTE*: `QORUS_FORCE_LOG_STDOUT` and `QORUS_FORCE_RESET_LOGGERS` conflict with each other — do not set both.
+
+### Elasticsearch logging
+
+Qorus can ship logs directly to Elasticsearch using the built-in `LoggerAppenderElasticSearch` appender. Set the `QORUS_ELASTICSEARCH_URL` environment variable:
+
+```
+docker run --name qorus \
+    --link pg:postgres \
+    -p 8011:8011 \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
+    -e QORUS_ELASTICSEARCH_URL="http://elasticsearch:9200" \
+    -e TZ=Europe/Prague \
+    -d public.ecr.aws/qorus/qorus-ee:latest
+```
+
+This configures all loggers to write to Elasticsearch with date-based index patterns (e.g. `qorus-wf-2026.02.28`, `qorus-svc-2026.02.28`).
+
+Logger configuration is stored in the database and persists across container restarts.
 
 ## Connecting to running container
 
@@ -229,11 +405,22 @@ The order in which these possibilities are checked:
     3. `$OMQ_DIR/user`
 3. The mounted `$OMQ_DIR` directories are either owned by the *root* user and group, or the volumes were not mounted (and are owned by *root* by default). In this case the default *qorus* user with UID and GID 999 will be used and the directories "chowned" by this user and group.
 
-Make sure to always run the Qorus Docker image under the *root* user (i.e. don't use the `--user` option of `docker run` command), otherwise the above setup will fail.
+In Qorus versions before 7.1, you must run the Qorus Docker image under the *root* user (i.e. don't use the `--user` option of `docker run` command), otherwise the above setup will fail.
+
+**Qorus 7.1+**: In rootless mode (podman or Docker rootless), `chown` is skipped automatically when directories are not writable, and `QORUS_UID`/`QORUS_GID` are auto-detected. The `--user` flag is also supported. See [Rootless Containers](#rootless-containers-qorus-71) for details.
 
 ## Enabling RBAC
 
-RBAC (Role-Based Access Control) is disabled by default in a new Docker instance of Qorus Enterprise Edition.  To enable it, edit the `$OMQ_DIR/etc/options` file in the container (the `$OMQ_DIR/etc` directory is mounted from the host as well, so this file can also be edited on the host) and enable the `qorus.rbac-security` option by including a line like the following in the file:
+RBAC (Role-Based Access Control) is disabled by default in a new Docker instance of Qorus Enterprise Edition.  To enable it, use one of the following methods:
+
+**Using an environment variable (Qorus 7.1+, recommended for containers):**
+```
+-e QORUS_RBAC_SECURITY=true
+```
+
+**Using the options file:**
+
+Edit the `$OMQ_DIR/etc/options` file in the container (the `$OMQ_DIR/etc` directory is mounted from the host as well, so this file can also be edited on the host) and enable the `qorus.rbac-security` option by including a line like the following in the file:
 ```
 qorus.rbac-security: true
 ```
@@ -258,14 +445,21 @@ To reset the *admin* password on subsequent runs of the Docker container, set `F
 
 ## Ports
 
-Qorus is set to run on port `8011` for HTTPS traffic by default (using a self-signed certificate), unless the user changes or mounts their own `options` file in the `$OMQ_DIR/etc` directory.  In order to be able to connect to these ports from outside the container, you have to "publish" these ports using the `-p` option of the
-`docker run` command.
+Qorus is set to run on port `8011` for HTTPS traffic by default (using a self-signed certificate).  The port can be changed via the `QORUS_HTTP_SECURE_SERVER` environment variable (Qorus 7.1+) or by editing the `$OMQ_DIR/etc/options` file.  In order to be able to connect to these ports from outside the container, you have to "publish" these ports using the `-p` option of the `docker run` command.
 
 ## System DB configuration
 
-There are two ways to configure Qorus's system DB:
+There are three ways to configure Qorus's system DB:
 
-1. Environment variables during the initial setup. Simply set the correct environment variables with DB connection
+1. **`QORUS_SYSTEMDB` environment variable (Qorus 7.1+, recommended for containers)**. Set the full connection string directly:
+
+    ```
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres"
+    ```
+
+    This is the preferred method for containerized deployments. Unlike the `OMQ_DB_*` variables, `QORUS_SYSTEMDB` works on every startup (not just the first initialization) and supports the full Qore datasource connection string format.
+
+2. **`OMQ_DB_*` environment variables** during the initial setup. Simply set the correct environment variables with DB connection
 info. For example:
 
     ```
@@ -275,10 +469,10 @@ info. For example:
     These could also be set from the Docker Compose configuration file.
 
     *NOTE*: The `OMQ_DB_*` environment variables only work when Qorus is initialized for the first time.  To change the DB
-    connection after the initial setup, edit the `qorus.systemdb` option in the `options` file as described in the
+    connection after the initial setup, use `QORUS_SYSTEMDB` (Qorus 7.1+) or edit the `qorus.systemdb` option in the `options` file as described in the
     following item.
 
-2. Edit the `$OMQ_DIR/etc/options` file with `qorus.systemdb` option set to the desired value
+3. Edit the `$OMQ_DIR/etc/options` file with `qorus.systemdb` option set to the desired value
    (`/opt/qorus/etc/options` in the Docker container, `qorus-etc/options` on the host). For example:
 
     ```
@@ -293,6 +487,8 @@ info. For example:
 
 The following are environment variables that you can set when running the Docker container with the `-e` options, or that you can configure in the Docker Compose file. They are read during the container initialization phase, before launching Qorus.
 
+In Qorus 7.1+, any Qorus option can also be set via a `QORUS_*` environment variable — see [Setting Options via Environment Variables](#setting-qorus-options-via-environment-variables-qorus-71) for the naming convention.
+
 | Variable | Description |
 | --- | --- |
 | `DISABLE_QORUS_TELEMETRY` | if set to `Y` will disable telemetry which will disable all access to Qore Technologies' cloud APIs as well as any associated functionality (Qorus 7+)
@@ -305,7 +501,7 @@ The following are environment variables that you can set when running the Docker
 | `OMQ_DB_USER` | database username (see `1` below) |
 | `OMQ_DB_PASS` | database password (see `1` below) |
 | `OMQ_DB_ENC` | database encoding, assumed to be `utf8` if omitted (see `1` below) |
-| `OMQ_DB_TABLESPACE` | DB tablespace, assumed to be `pg_default` if omitted and the system DB is PostgreSQL; note that this tablespace is used for both data and indexes; for separate tablespaces, edit the `qorus-client.omq-data-tablespace` and `qorus-client.omq-index-tablespace` options directly in the `options` file |
+| `OMQ_DB_TABLESPACE` | DB tablespace, assumed to be `pg_default` if omitted and the system DB is PostgreSQL; note that this tablespace is used for both data and indexes; for separate tablespaces, use env vars `QORUS_CLIENT_OMQ_DATA_TABLESPACE` and `QORUS_CLIENT_OMQ_INDEX_TABLESPACE` (Qorus 7.1+) or edit the `qorus-client.omq-data-tablespace` and `qorus-client.omq-index-tablespace` options in the `options` file |
 | `OMQUSER_DB_NAME` | `omquser` database name (see `3` below);  |
 | `OMQUSER_DB_TYPE` | database type, one of `pgsql`, `oracle` or `mysql` (see `3` below) |
 | `OMQUSER_DB_HOST` | database host, assumed to be `localhost` if omitted (see `3` below) |
@@ -315,16 +511,20 @@ The following are environment variables that you can set when running the Docker
 | `OPENAI_API_KEY` | the Open AI API key (Qorus 7+)
 | `QORE_TYPESCRIPT_ACTION_SCRIPTS` | A colon-separated list of JavaScript files containing data provider app-action definitions and code; files must use absolute paths from the server's perspective; for example a file in a persistent local location like `user/apps/my_app/index.js`, the path to use in this environment variable would be `/opt/qorus/user/apps/my_app/index.js` (Qorus 7+) |
 | `QORUS_ADMIN_PASS` | Qorus admin user password, to which the *admin* account password will be set (see `2` below) |
+| `QORUS_DUMB_INIT` | set to `1` to use `dumb-init` instead of `runit` as the init system (Qorus 7.1+) |
+| `QORUS_ELASTICSEARCH_URL` | Elasticsearch URL for log shipping, e.g. `http://elasticsearch:9200`; configures all loggers to write to Elasticsearch with date-based index patterns (Qorus 7.1+); see [Elasticsearch logging](#elasticsearch-logging) |
 | `QORUS_FORCE_CHECK_SCHEMA` | Force the schema alignment to run; allows for DB downgrades to be performed when starting Qorus
 | `QORUS_FORCE_LOG_STDOUT` | Reconfigure all loggers and appenders to output to `stdout`; conflicts with `QORUS_FORCE_RESET_LOGGERS` (requires Qorus 7.0.7+)
 | `QORUS_FORCE_RESET_LOGGERS` | Reconfigure all loggers and appenders to output to standard file locations; conflicts with `QORUS_FORCE_LOG_STDOUT` (requires Qorus 7.0.7+)
-| `QORUS_GID` | GID under which Qorus will run |
-| `QORUS_UID` | UID under which Qorus will run |
+| `QORUS_GID` | GID under which Qorus will run; auto-detected in rootless mode (Qorus 7.1+) |
+| `QORUS_MASTER_PASSWORD` | master password for encryption key derivation; enables volumeless operation by storing keys in the DB (Qorus 7.1+); see [Master Password](#master-password-qorus-71) |
+| `QORUS_SYSTEMDB` | system DB connection string, e.g. `pgsql:omq/omq@postgres(utf8)%db-host`; preferred over `OMQ_DB_*` variables (Qorus 7.1+); works on every startup, not just initial setup |
+| `QORUS_UID` | UID under which Qorus will run; auto-detected in rootless mode (Qorus 7.1+) |
 | `TZ` | The time zone locale for the container (ex: `Europe/Prague`: see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones for more info)
 
-The environment variables related to system DB configuration are more suited for just trying out the Qorus Docker image. For production use-cases, please consider mounting the `$OMQ_DIR/etc` directory with the `options` file already properly configured.
+The `OMQ_DB_*` environment variables related to system DB configuration are more suited for just trying out the Qorus Docker image. For production use-cases with Qorus 7.1+, use `QORUS_SYSTEMDB` with `QORUS_MASTER_PASSWORD` for a clean, volumeless deployment. For older versions, consider mounting the `$OMQ_DIR/etc` directory with the `options` file already properly configured.
 
 *NOTES*
-1. The DB environment variables (`OMQ_DB_*`) only take effect when Qorus is first initialized; if an `$OMQ_DIR/etc/options` file exists already with a `qorus.systemdb` option, these options are ignored.  In this case, make changes directly to the `$OMQ_DIR/etc/options` file and restart the container.
+1. The DB environment variables (`OMQ_DB_*`) only take effect when Qorus is first initialized; if an `$OMQ_DIR/etc/options` file exists already with a `qorus.systemdb` option, these options are ignored.  In this case, use `QORUS_SYSTEMDB` (Qorus 7.1+) or edit the `$OMQ_DIR/etc/options` file directly and restart the container.
 2. Options related to RBAC and users are only supported by the Enterprise Edition; the Community Edition does not support RBAC or users
 3. The `omquser` datasource is created with the same connection as the main system schema if no `OMQUSER_DB_*` environment variables are set

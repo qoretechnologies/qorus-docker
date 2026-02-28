@@ -2,7 +2,25 @@ See:
 - [qorus-ce](qorus-ce) for detailed info about Docker images for the Community Edition
 - [qorus-ee](qorus-ee) for detailed info about Docker images for the Enterprise Edition
 
-## Quick Start for Qorus Community Edition in Docker
+## Quick Start — Volumeless (Qorus 7.1+)
+
+Qorus 7.1+ supports volumeless operation — no mounted volumes, options files, or key files needed:
+
+```
+docker run --name pg -e POSTGRES_PASSWORD=omq -d postgres:17
+docker run --name qorus \
+    --link pg:postgres \
+    -p 8011:8011 \
+    -e QORUS_SYSTEMDB="pgsql:omq/omq@postgres(utf8)%postgres" \
+    -e QORUS_MASTER_PASSWORD="your-secure-password" \
+    -e TZ=Europe/Prague \
+    -d public.ecr.aws/qorus/qorus-ee:latest
+```
+
+Logs go to stdout, options are stored in the database, and encryption keys are derived from the master password and stored in the DB. See the [Enterprise Edition README](qorus-ee) for details on volumeless operation, the master password, rootless containers, and the generic `QORUS_*` environment variable convention.
+
+## Quick Start — With Persistent Volumes
+
 ```
 git clone https://github.com/qoretechnologies/qorus-docker.git
 cd qorus-docker/qorus-ce
